@@ -1,0 +1,135 @@
+import asyncio
+import random
+import logging
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
+from aiosqlite import connect
+from config import BOT_TOKEN
+
+logging.basicConfig(level=logging.INFO)
+
+DB_NAME = "bot_data.db"
+
+# --- База данных ---
+async def init_db():
+    async with connect(DB_NAME) as db:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                balance INTEGER NOT NULL DEFAULT 1000
+            )
+        """)
+        await db.commit()
+
+async def get_balance(user_id: int) -> int:
+    async with connect(DB_NAME) as db:
+        cur = await db.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,))
+        row = await cur.fetchone()
+        if row is None:
+            # Создаём пользователя с балансом 1000
+            await db.execute("INSERT INTO users (user_id, balance) VALUES (?, ?)", (user_id, 1000))
+            await db.commit()
+            return 1000
+        return row[0]
+
+async def change_balance(user_id: int, delta: int) -> int:
+    """Изменяет баланс и возвращает новый баланс. Если недостаточно средств — ничего не делает."""
+    async with connect(DB_NAME) as db:
+        cur = await db.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,))
+        row = await cur.fetchone()
+        if row is None:
+            await db.execute("INSERT INTO users (user_id, balance) VALUES (?, ?)", (user_id, 0))
+            current = 0
+        else:
+            current = row[0]
+
+        new_balance = current + delta
+        if new_balance < 0:
+            return current  # не разрешаем отрицательный баланс
+
+        await db.execute("UPDATE users SET balance = ? WHERE user_id = ?", (new_balance, user_id))
+        await db.commit()
+        return new_balance
+
+# --- Механика духов ---
+SPIRITS = [
+    {"name": "Ничего", "multiplier": 0.0},
+    {"name": "Дух Амона", "multiplier": 1.5},
+    {"name": "Дух Виверны", "multiplier": 2.0},
+    {"name": "Дух Тайги", "multiplier": 5.0},
+    {"name": "Дух Лисы", "multiplier": 10.0},
+]
+
+# Распределение шансов: чем выше множитель, тем реже
+WEIGHTS = [60, 25, 10, 4, 1]  # пример: 60% ничего, 25% Амон и т.д.
+
+async def roll_spirit():
+    return random.choices(SPIRITS, weights=WEIGHTS, k=1)[0]
+
+# --- Клавиатуры ---
+def get_main_keyboard() -> ReplyKeyboardMarkup:
+    kb = [
+        [KeyboardButton(text="💰 Баланс"), KeyboardButton(text="🎲 /зов ставка")]
+    ]
+    return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+
+# --- Обработчики ---
+async def cmd_start(message: types.Message):
+    await message.answer(
+        f"Привет, {message.from_user.first_name}! 🎉\n"
+        "Это игровой бот с внутренней валютой.\n"
+        "Нажми кнопки ниже или используй команды.",
+        reply_markup=get_main_keyboard()
+    )
+
+async def show_balance(message: types.Message):
+    balance = await get_balance(message.from_user.id)
+    await message.answer(f"Твой баланс: {balance} монет 🪙")
+
+async def cmd_roll(message: types.Message):
+    user_id = message.from_user.id
+    cost = 100  # стоимость одной ставки
+
+    balance = await get_balance(user_id)
+    if balance < cost:
+        await message.answer(
+            f"Недостаточно средств! Твой баланс: {balance} монет.\n"
+            "Можно получить стартовые монеты или пополнить баланс (если добавите команду пополнения)."
+        )
+        return
+
+    # Списываем ставку
+    new_balance = await change_balance(user_id, -cost)
+
+    spirit = await roll_spirit()
+    win_amount = int(cost * spirit["multiplier"])
+
+    # Начисляем выигрыш
+    final_balance = await change_balance(user_id, win_amount)
+
+    emoji = "🌑" if spirit["multiplier"] == 0 else "✨"
+    text = (
+        f"{emoji} Ты призвал духа: **{spirit['name']}**\n"
+        f"Множитель: x{spirit['multiplier']}\n"
+        f"Ставка: {cost} монет\n"
+        f"Выигрыш: {win_amount} монет\n"
+        f"Твой новый баланс: {final_balance} монет"
+    )
+    await message.answer(text, parse_mode="Markdown")
+
+# --- Запуск ---
+async def main():
+    await init_db()
+    bot = Bot(token=BOT_TOKEN)
+    dp = Dispatcher()
+
+    dp.message.register(cmd_start, Command("start"))
+    dp.message.register(show_balance, F.text == "💰 Баланс")
+    dp.message.register(cmd_roll, Command("зов"))
+    dp.message.register(cmd_roll, F.text == "🎲 /зов ставка")
+
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
